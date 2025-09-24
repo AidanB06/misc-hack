@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MiscHack – HTML/JS Roguelike</title>
+  <style>
+    :root{ --bg:#000000; --fg:#ffffff; }
+    html,body{height:100%;}
+    body{
+      margin:0; background:var(--bg); color:var(--fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      display:grid; grid-template-rows:auto 1fr auto; min-height:100vh;
+    }
+    header,footer{padding:10px 14px; display:flex; gap:12px; align-items:center; background:#000000; color:var(--fg);}
+    header{border-bottom:1px solid #333;} footer{border-top:1px solid #333;}
+    .title{font-weight:700;}
+    .btn{background:#000; color:var(--fg); border:1px solid #333; padding:6px 10px; border-radius:10px; cursor:pointer}
+    .btn:hover{border-color:#666}
+    .layout{display:grid; grid-template-columns: 1fr 330px; gap:14px; padding:14px;}
+    .panel{background:#000; border:1px solid #333; border-radius:14px; padding:12px; color:var(--fg);}
+    .panel h2{font-size:14px; margin:0 0 6px 0;}
+    #log{height:220px; overflow:auto; white-space:pre-wrap; word-break:break-all; line-height:1.25; font-family:monospace; font-size:14px;}
+    #inv{height:160px; overflow:auto; white-space:pre-wrap; font-family:monospace; font-size:14px;}
+    #canvasWrap{display:grid; place-items:center;}
+    canvas{background:#000; border-radius:14px; border:1px solid #333; image-rendering: pixelated;}
+    kbd{background:#000; padding:1px 5px; border-radius:6px; border:1px solid #333; color:var(--fg);}
+    .mono{font-family:monospace;}
+    #codeInput { background:#111; color:var(--fg); border:1px solid #333; padding:6px; border-radius:8px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title">MiscHack</div>
+    <button class="btn" id="btnNew">New Game</button>
+    <button class="btn" id="btnCodeSave">Generate Code</button>
+    <button class="btn" id="btnCodeLoad">Load Code</button>
+    <input type="text" id="codeInput" placeholder="Paste save code here" style="display:none; width:360px;">
+    <span class="help">Move: Arrow keys or <kbd>HJKL</kbd>/<kbd>YUBN</kbd> · Wait: <kbd>.</kbd> · Pick up: <kbd>G</kbd> · Descend: <kbd>&gt;</kbd> · Inventory: <kbd>I</kbd> · Help: <kbd>?</kbd></span>
+  </header>
+
+  <main class="layout">
+    <section id="canvasWrap" class="panel">
+      <canvas id="view" width="960" height="576" aria-label="dungeon"></canvas>
+    </section>
+    <aside class="panel">
+      <h2>Stats</h2>
+      <pre id="stats" class="mono"></pre>
+
+      <h2>Inventory</h2>
+      <pre id="inv">(empty)</pre>
+
+      <h2>Message Log</h2>
+      <pre id="log"></pre>
+    </aside>
+  </main>
+
+  <footer>
+    <div>Goal: Descend to depth 3 and take the Sonichu Medallion to win.</div>
+  </footer>
+
+<script>
+// === Mini NetHack – fixed + save/load/autosave integrated ===
+(() => {
+  // --- Config ---
+  const MAP_W = 64, MAP_H = 36;
+  const TILE = 16;
+  const FOV_RADIUS = 10;
+  const ROOM_ATTEMPTS = 60;
+  const MIN_ROOM = 4, MAX_ROOM = 10;
+  const MONSTERS_PER_DEPTH = 10;
+  const POTIONS_PER_DEPTH = 5;
+  const MAX_DEPTH = 3;
+  const SAV_KEY = 'miscHack_save_v1';
+
+  // --- PRNG (seeded) ---
+  function mulberry32(a){ return function(){ let t = a += 0x6D2B79F5; t = Math.imul(t ^ t >>> 15, t | 1); t ^= t + Math.imul(t ^ t >>> 7, t | 61); return ((t ^ t >>> 14) >>> 0) / 4294967296; } }
+  let rng = mulberry32((Date.now()>>>0) ^ 0x9e3779b9);
+  function R(n){ return Math.floor(rng()*n); }
+  function Rr(a,b){ return a + R(b-a+1); }
+
+  // --- Types & Entities ---
+  const T = { WALL:1, FLOOR:2, STAIRS:3 };
+  class Entity {
+    constructor(x,y,ch){
+      this.x=x; this.y=y; this.ch=ch; this.blocks=true; this.name='thing';
+      this.hp=1; this.maxhp=1; this.atk=1; this.def=0; this.ai=null;
+      this.pickable=false; this.onUse=null;
+    }
+    get pos(){ return [this.x,this.y]; }
+  }
+
+  // --- State ---
+  const S = { depth:1, map:[], seen:[], ents:[], player:null, msgs:[], inv:[], running:false };
+
+  // --- DOM ---
+  const canvas = document.getElementById('view');
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+  const W = MAP_W*TILE, H = MAP_H*TILE;
+  canvas.width = W; canvas.height = H;
+  const $log = document.getElementById('log');
+  const $inv = document.getElementById('inv');
+  const $stats = document.getElementById('stats');
+  const $codeInput = document.getElementById('codeInput');
+
+  function msg(s){
+    // append message and keep last ~200 messages
+    S.msgs.push(typeof s === 'string' ? s : String(s));
+    if(S.msgs.length>200) S.msgs.shift();
+    $log.textContent = S.msgs.slice(-50).join('\n\n');
+    $log.scrollTop = $log.scrollHeight;
+  }
+
+  // --- Map helpers ---
+  function idx(x,y){ return y*MAP_W + x; }
+  function inBounds(x,y){ return x>=0 && y>=0 && x<MAP_W && y<MAP_H; }
+  function passable(x,y){ if(!inBounds(x,y)) return false; return S.map[idx(x,y)]!==T.WALL; }
+
+  // Bresenham LOS
+  function los(x0,y0,x1,y1){
+    let dx=Math.abs(x1-x0), sx=x0<x1?1:-1;
+    let dy=-Math.abs(y1-y0), sy=y0<y1?1:-1;
+    let err=dx+dy;
+    while(true){
+      if(x0===x1 && y0===y1) return true;
+      if(!inBounds(x0,y0)) return false;
+      if(!(x0===x1 && y0===y1) && S.map[idx(x0,y0)]===T.WALL) return false;
+      let e2=2*err;
+      if(e2>=dy){ err+=dy; x0+=sx; }
+      if(e2<=dx){ err+=dx; y0+=sy; }
+    }
+  }
+
+  function computeFOV(cx,cy){
+    const vis = new Uint8Array(MAP_W*MAP_H);
+    const r = FOV_RADIUS;
+    for(let y=Math.max(0,cy-r); y<=Math.min(MAP_H-1,cy+r); y++){
+      for(let x=Math.max(0,cx-r); x<=Math.min(MAP_W-1,cx+r); x++){
+        const dx=x-cx, dy=y-cy;
+        if(dx*dx+dy*dy<=r*r && los(cx,cy,x,y)) vis[idx(x,y)] = 1;
+      }
+    }
+    return vis;
+  }
+
+  // --- Dungeon generation ---
+  function genMap(){
+    const map = new Uint8Array(MAP_W*MAP_H).fill(T.WALL);
+    const rooms = [];
+    for(let i=0;i<ROOM_ATTEMPTS;i++){
+      const w = Rr(MIN_ROOM, MAX_ROOM), h = Rr(MIN_ROOM, MAX_ROOM);
+      const x = Rr(1, MAP_W-w-2), y = Rr(1, MAP_H-h-2);
+      const rect = {x,y,w,h}; let ok=true;
+      for(const r of rooms){ if(!(x+w+1<r.x || r.x+r.w+1<x || y+h+1<r.y || r.y+r.h+1<y)){ ok=false; break; } }
+      if(!ok) continue;
+      rooms.push(rect);
+      for(let yy=y; yy<y+h; yy++) for(let xx=x; xx<x+w; xx++) map[idx(xx,yy)] = T.FLOOR;
+    }
+    rooms.sort((a,b)=> (a.x + a.y) - (b.x + b.y));
+    function carveLine(x0,y0,x1,y1){
+      while(x0!==x1){ map[idx(x0,y0)] = T.FLOOR; x0 += Math.sign(x1-x0); }
+      while(y0!==y1){ map[idx(x0,y0)] = T.FLOOR; y0 += Math.sign(y1-y0); }
+      map[idx(x1,y1)] = T.FLOOR;
+    }
+    for(let i=1;i<rooms.length;i++){
+      const a = rooms[i-1], b = rooms[i];
+      const ax = Rr(a.x, a.x+a.w-1), ay = Rr(a.y, a.y+a.h-1);
+      const bx = Rr(b.x, b.x+b.w-1), by = Rr(b.y, b.y+b.h-1);
+      carveLine(ax,ay,bx,by);
+    }
+    return { map, rooms };
+  }
+
+  // --- Spawning & helpers ---
+  function placeAtFloor(){ let x,y; do{ x=R(MAP_W); y=R(MAP_H); }while(S.map[idx(x,y)]!==T.FLOOR || occAt(x,y)); return [x,y]; }
+  function occAt(x,y){ return S.ents.find(e=>e.blocks && e.x===x && e.y===y); }
+
+  function spawnPlayer(room){
+    const x = Rr(room.x, room.x+room.w-1), y = Rr(room.y, room.y+room.h-1);
+    const p = new Entity(x,y,'@'); p.name='you'; p.maxhp=20; p.hp=p.maxhp; p.atk=4; p.def=1; p.blocks=true;
+    S.player = p; S.ents.push(p);
+  }
+
+  function spawnMonster(){
+    const [x,y] = placeAtFloor();
+    const m = new Entity(x,y,'g'); m.name='goblin'; m.maxhp=5; m.hp=m.maxhp; m.atk=2+R(2); m.def=0; m.ai='chase';
+    S.ents.push(m);
+  }
+
+  function spawnOrc(){
+    const [x,y] = placeAtFloor();
+    const o = new Entity(x,y,'o'); o.name='orc'; o.maxhp=20; o.hp=o.maxhp; o.atk=2+R(2); o.def=0; o.ai='chase';
+    S.ents.push(o);
+  }
+
+  function spawnPotion(){
+    const [x,y] = placeAtFloor();
+    const it = new Entity(x,y,'!'); it.name='healing potion'; it.blocks=false; it.pickable=true;
+    it.onUse = (who)=>{ const heal = 6 + R(6); who.hp = Math.min(who.maxhp, who.hp + heal); msg(`You quaff a potion and recover ${heal} HP.`); };
+    S.ents.push(it);
+  }
+
+  function placeStairs(room){
+    const x = Rr(room.x, room.x+room.w-1), y = Rr(room.y, room.y+room.h-1);
+    S.map[idx(x,y)] = T.STAIRS;
+  }
+
+  // --- Movement & combat ---
+  function tryMove(who, dx, dy){
+    const nx=who.x+dx, ny=who.y+dy;
+    if(!passable(nx,ny)) return false;
+    const b = occAt(nx,ny);
+    if(b && b!==who){
+      // combat
+      if(who===S.player || b===S.player){ attack(who,b); }
+      return false;
+    }
+    who.x=nx; who.y=ny;
+    return true;
+  }
+
+  function attack(a,b){
+    const roll = Math.max(1, a.atk + R(4) - b.def);
+    b.hp -= roll;
+    if(a===S.player) msg(`You hit the ${b.name} for ${roll}.`);
+    else msg(`The ${a.name} hits you for ${roll}.`);
+    if(b.hp<=0){
+      if(b===S.player){
+        msg("You die... Press New Game to try again.");
+        S.running=false;
+      } else {
+        msg(`The ${b.name} dies.`);
+        // leave corpse
+        b.blocks=false; b.ch='x'; b.ai=null; b.onUse=null; b.pickable=false;
+      }
+    }
+  }
+
+  function stepTowards(who, tx, ty){
+    const dx = Math.sign(tx-who.x), dy = Math.sign(ty-who.y);
+    if(tryMove(who, dx, 0)) return;
+    if(tryMove(who, 0, dy)) return;
+    if(tryMove(who, dx, dy)) return;
+  }
+
+  // --- Turn engine ---
+  function tickMonsters(vis){
+    for(const e of S.ents.slice()){
+      if(!e.ai) continue;
+      if(e.ai==='chase'){
+        if(vis[idx(e.x,e.y)]){
+          if(Math.abs(e.x-S.player.x)+Math.abs(e.y-S.player.y) <= 1){
+            attack(e, S.player);
+          } else {
+            stepTowards(e, S.player.x, S.player.y);
+          }
+        }
+      }
+    }
+  }
+
+  // --- Rendering ---
+  function updateStats(){
+    if(!S.player) return;
+    const s = `Depth: ${S.depth}\nHP: ${S.player.hp}/${S.player.maxhp}\nATK: ${S.player.atk}\nDEF: ${S.player.def}`;
+    $stats.textContent = s;
+  }
+
+  function draw(){
+    if(!S.player) return computeFOV(0,0);
+    ctx.clearRect(0,0,W,H);
+    ctx.fillStyle = '#000'; ctx.fillRect(0,0,W,H);
+    ctx.font = `${Math.floor(TILE*0.9)}px ui-monospace, monospace`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    const vis = computeFOV(S.player.x, S.player.y);
+    for(let y=0;y<MAP_H;y++){
+      for(let x=0;x<MAP_W;x++){
+        const v = vis[idx(x,y)]; if(v) S.seen[idx(x,y)] = 1;
+        const seen = S.seen[idx(x,y)];
+        let ch = ' '; const t = S.map[idx(x,y)];
+        if(seen){
+          if(t===T.WALL) ch='#';
+          else if(t===T.FLOOR) ch='.';
+          else if(t===T.STAIRS) ch='>';
+          const px = x*TILE + TILE/2, py = y*TILE + TILE/2;
+          ctx.fillStyle = '#fff'; ctx.fillText(ch, px, py);
+        }
+      }
+    }
+    for(const e of S.ents){
+      if(e===S.player) continue;
+      if(!vis[idx(e.x,e.y)]) continue;
+      ctx.fillStyle = '#fff'; ctx.fillText(e.ch, e.x*TILE+TILE/2, e.y*TILE+TILE/2);
+    }
+    if(S.player){ ctx.fillStyle = '#fff'; ctx.fillText('@', S.player.x*TILE+TILE/2, S.player.y*TILE+TILE/2); }
+    updateStats();
+    return vis;
+  }
+
+  // --- Input & helpers ---
+  const DIRS = {
+    'ArrowLeft':[-1,0],'ArrowRight':[1,0],'ArrowUp':[0,-1],'ArrowDown':[0,1],
+    'h':[-1,0],'l':[1,0],'k':[0,-1],'j':[0,1],
+    'y':[-1,-1],'u':[1,-1],'b':[-1,1],'n':[1,1]
+  };
+
+  window.addEventListener('keydown', (ev) => {
+    if(!S.running && ev.key!=='>') return;
+    if(ev.key in DIRS){
+      ev.preventDefault();
+      const [dx,dy] = DIRS[ev.key];
+      if(tryMove(S.player, dx, dy)){
+        const vis = draw();
+        tickMonsters(vis);
+        draw();
+        autoSave(); // autosave after move
+      }
+    } else if(ev.key === '.'){
+      ev.preventDefault();
+      const vis = draw();
+      tickMonsters(vis);
+      draw();
+      msg('You wait.');
+      autoSave();
+    } else if(ev.key === 'g' || ev.key === 'G'){
+      ev.preventDefault();
+      pickup();
+      draw();
+      autoSave();
+    } else if(ev.key === 'i' || ev.key === 'I'){
+      ev.preventDefault();
+      showInventory();
+    } else if(ev.key === '>'){
+      ev.preventDefault();
+      tryDescend();
+      autoSave();
+    } else if(ev.key === '?'){
+      ev.preventDefault();
+      help();
+    }
+  }, {passive:false});
+
+  function pickup(){
+    const here = S.ents.find(e=>e.pickable && e.x===S.player.x && e.y===S.player.y);
+    if(here){
+      S.inv.push(here);
+      S.ents = S.ents.filter(e=>e!==here);
+      msg(`You pick up ${here.name}.`);
+      updateInv();
+    } else msg('Nothing to pick up.');
+  }
+
+  function updateInv(){
+    if(S.inv.length===0){ $inv.textContent='(empty)'; return; }
+    $inv.textContent = S.inv.map((it,i)=>`${String.fromCharCode(97+i)}) ${it.name}`).join('\n');
+  }
+
+  function showInventory(){
+    if(S.inv.length===0){ msg('Your pack is empty.'); return; }
+    msg('Inventory: ' + S.inv.map((it,i)=>`${String.fromCharCode(97+i)}) ${it.name}`).join(', '));
+    waitForLetter();
+  }
+
+  function waitForLetter(){
+    const handler = (ev) => {
+      const k = ev.key;
+      if(k === 'Escape'){ window.removeEventListener('keydown', handler, true); return; }
+      const i = k.charCodeAt(0)-97;
+      if(i>=0 && i<S.inv.length){
+        ev.preventDefault();
+        const it = S.inv[i];
+        if(it.onUse){ it.onUse(S.player); S.inv.splice(i,1); updateInv(); draw(); autoSave(); }
+        window.removeEventListener('keydown', handler, true);
+      }
+    };
+    window.addEventListener('keydown', handler, true);
+  }
+
+  function tryDescend(){
+    if(S.map[idx(S.player.x,S.player.y)] === T.STAIRS){
+      if(S.depth >= MAX_DEPTH){
+        msg('You grasp the Sonichu Medallion and ascend victorious, Chris-chan smiles upon you!');
+        S.running = false;
+        autoSave();
+        return;
+      }
+      S.depth++;
+      msg(`You descend to depth ${S.depth}.`);
+      buildLevel(true);
+      autoSave();
+    } else msg('You search for stairs, but find none.');
+  }
+
+  function help(){
+    msg('Controls: arrows/HJKL (move), YUBN (diagonals), . (wait), G (pick up), I (inventory/use), > (descend), ? (help). Kill goblins, drink potions, find > to go deeper. Win on depth 3.');
+  }
+
+  // --- Level builder ---
+  function buildLevel(keepStats=false){
+    S.map = []; S.seen = new Uint8Array(MAP_W*MAP_H); S.ents = []; if(!keepStats){ S.inv = []; S.depth = 1; }
+    const {map, rooms} = genMap();
+    S.map = map;
+    const startRoom = rooms[0] || {x:2,y:2,w:6,h:6};
+    spawnPlayer(startRoom);
+    placeStairs(rooms[rooms.length-1] || startRoom);
+    for(let i=0;i<MONSTERS_PER_DEPTH+S.depth;i++) spawnMonster();
+    for(let i=0;i<2+S.depth;i++) spawnOrc();
+    for(let i=0;i<POTIONS_PER_DEPTH;i++) spawnPotion();
+    updateInv();
+    msg(`A new dungeon awaits (depth ${S.depth}).`);
+    S.running = true;
+    draw();
+  }
+
+  // --- Save / Load functions ---
+  function getSaveData(){
+    // serialize ents and inventory separately
+    const entsData = S.ents.map(e => ({
+      x:e.x, y:e.y, ch:e.ch, name:e.name, hp:e.hp, maxhp:e.maxhp, atk:e.atk, def:e.def,
+      ai:e.ai, pickable: !!e.pickable, onUse: !!e.onUse, blocks: !!e.blocks
+    }));
+    const invData = S.inv.map(e => ({
+      name:e.name, ch:e.ch, hp:e.hp, maxhp:e.maxhp, atk:e.atk, def:e.def, onUse: !!e.onUse
+    }));
+    return {
+      depth: S.depth,
+      map: Array.from(S.map),
+      seen: Array.from(S.seen),
+      ents: entsData,
+      inv: invData
+    };
+  }
+
+  function getSaveCode(){
+    try{
+      const json = JSON.stringify(getSaveData());
+      return btoa(json);
+    }catch(e){
+      console.error('Failed to generate save code', e);
+      return null;
+    }
+  }
+
+  function generateSaveCode(){
+    const code = getSaveCode();
+    if(code){
+      msg(`Save Code:\n${code}`);
+      // also persist to localStorage
+      try{ localStorage.setItem(SAV_KEY, code); msg('Saved to localStorage.'); }catch(e){ console.warn('localStorage save failed', e); }
+    } else msg('Failed to generate save code.');
+    return code;
+  }
+
+  function loadFromCode(code){
+    try{
+      if(!code || !code.trim()) return false;
+      const json = atob(code.trim());
+      const saveData = JSON.parse(json);
+
+      // restore map / seen
+      if(!saveData.map || !saveData.ents){ throw new Error('Invalid save shape'); }
+      S.depth = saveData.depth || 1;
+      S.map = new Uint8Array(saveData.map);
+      S.seen = new Uint8Array(saveData.seen || new Array(MAP_W*MAP_H).fill(0));
+
+      // ents
+      S.ents = (saveData.ents || []).map(e => {
+        const ent = new Entity(e.x,e.y,e.ch);
+        ent.name = e.name; ent.hp = e.hp; ent.maxhp = e.maxhp; ent.atk = e.atk; ent.def = e.def;
+        ent.ai = e.ai; ent.pickable = !!e.pickable; ent.blocks = !!e.blocks;
+        if(e.onUse){
+          // reconstruct known onUse by name/type (currently healing potion)
+          if(ent.name && ent.name.toLowerCase().includes('potion')) {
+            ent.onUse = (who)=>{ const heal = 6 + R(6); who.hp = Math.min(who.maxhp, who.hp + heal); msg(`You quaff a potion and recover ${heal} HP.`); };
+          }
+        }
+        return ent;
+      });
+
+      // inventory (not in ents)
+      S.inv = (saveData.inv || []).map(e => {
+        const it = new Entity(0,0,e.ch);
+        it.name = e.name; it.hp = e.hp; it.maxhp = e.maxhp; it.atk = e.atk; it.def = e.def;
+        it.pickable = true; it.blocks = false;
+        if(e.onUse){
+          if(it.name && it.name.toLowerCase().includes('potion')){
+            it.onUse = (who)=>{ const heal = 6 + R(6); who.hp = Math.min(who.maxhp, who.hp + heal); msg(`You quaff a potion and recover ${heal} HP.`); };
+          }
+        }
+        return it;
+      });
+
+      // find player entity
+      S.player = S.ents.find(e=>e.name==='you') || S.ents[0] || null;
+      if(!S.player){
+        // fallback: create a player if none found
+        const fallback = new Entity(2,2,'@'); fallback.name='you'; fallback.maxhp=20; fallback.hp=20; fallback.atk=4; fallback.def=1; S.player = fallback; S.ents.push(fallback);
+      }
+
+      updateInv();
+      draw();
+      msg('✅ Save code loaded!');
+      S.running = true;
+      // store loaded code to localStorage
+      try{ localStorage.setItem(SAV_KEY, code.trim()); }catch(e){}
+      return true;
+    }catch(e){
+      console.error('Failed to load save code', e);
+      msg('❌ Invalid save code.');
+      return false;
+    }
+  }
+
+  // --- Autosave / Autoload helpers ---
+  function autoSave(){
+    const code = getSaveCode();
+    if(!code) return;
+    try{ localStorage.setItem(SAV_KEY, code); }catch(e){ /* ignore */ }
+  }
+
+  function autoLoad(){
+    try{
+      const raw = localStorage.getItem(SAV_KEY);
+      if(raw){
+        const ok = loadFromCode(raw);
+        if(ok) { msg('💾 Autosave restored.'); return true; }
+      }
+    }catch(e){ console.warn('autoload failed', e); }
+    return false;
+  }
+
+  // --- UI hooks ---
+  document.getElementById('btnNew').addEventListener('click', ()=>{
+    S.depth = 1; buildLevel(false); autoSave(); msg('New game started.');
+  });
+
+  document.getElementById('btnCodeSave').addEventListener('click', ()=>{
+    generateSaveCode();
+  });
+
+  document.getElementById('btnCodeLoad').addEventListener('click', ()=>{
+    if($codeInput.style.display === 'none' || $codeInput.style.display === ''){
+      $codeInput.style.display = 'inline-block';
+      $codeInput.focus();
+    } else {
+      const code = $codeInput.value.trim();
+      if(code){
+        const ok = loadFromCode(code);
+        if(ok) { $codeInput.value = ''; $codeInput.style.display = 'none'; }
+      } else {
+        $codeInput.style.display = 'none';
+      }
+    }
+  });
+
+  // also load when pressing Enter in the input (nice for UX)
+  $codeInput.addEventListener('keydown', (ev)=>{
+    if(ev.key === 'Enter'){
+      ev.preventDefault();
+      const code = $codeInput.value.trim();
+      if(code){
+        const ok = loadFromCode(code);
+        if(ok){ $codeInput.value=''; $codeInput.style.display='none'; }
+      }
+    } else if(ev.key === 'Escape'){
+      $codeInput.style.display='none';
+    }
+  });
+
+  // Autosave triggers after actions (move/pickup/use/descend) are called in those functions above.
+
+  // --- Boot ---
+  if(!autoLoad()){
+    buildLevel(false);
+    autoSave();
+  } else {
+    // already drawn by loadFromCode
+    draw();
+  }
+
+})();
+</script>
+</body>
+</html>
